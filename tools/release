@@ -218,7 +218,7 @@ recorded_kernel_tag() {
   t=$(get kernel_tag)
   printf '%s' "${t:-${kernel_tag:-kernel-$version}}"
 }
-desc() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" "$conf"; }
+desc() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$conf" | tail -1; }
 # The release string of the release worktree at COMMIT:
 # <version>-omamobile-g<sha12>, what uname -r prints for a release build
 release_string() {
