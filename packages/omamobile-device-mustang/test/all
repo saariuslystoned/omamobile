@@ -691,4 +691,232 @@ MOCK_BTMGMT_LOG="$tmp/btmgmt.log" \
 bash "$bt_addr" hci0
 assert_absent '^public-addr' "$tmp/btmgmt.log"
 
-echo "ok - omamobile-device-mustang laguna-hyprland-session, chromium wrapper, and bluetooth coex/addr"
+# --- omamobile-thermal-charger-guard unit tests ---
+tcg=$pkg_dir/bin/omamobile-thermal-charger-guard
+sh -n "$tcg"
+
+stage_tcg="$tmp/stage-tcg"
+"$pkg_dir/install" "$stage_tcg"
+test -x "$stage_tcg/usr/bin/omamobile-thermal-charger-guard"
+test -f "$stage_tcg/usr/lib/systemd/system/omamobile-thermal-charger-guard.service"
+test -L "$stage_tcg/usr/lib/systemd/system/multi-user.target.wants/omamobile-thermal-charger-guard.service"
+grep -q 'Before=laguna-hyprland.service' "$stage_tcg/usr/lib/systemd/system/omamobile-thermal-charger-guard.service"
+
+tcg_root="$tmp/tcg"
+mkdir -p \
+  "$tcg_root/thermal/thermal_zone0" "$tcg_root/thermal/thermal_zone1" \
+  "$tcg_root/thermal/thermal_zone2" "$tcg_root/thermal/thermal_zone3" \
+  "$tcg_root/thermal/thermal_zone4" "$tcg_root/thermal/thermal_zone5" \
+  "$tcg_root/thermal/thermal_zone6" "$tcg_root/thermal/thermal_zone7" \
+  "$tcg_root/thermal/thermal_zone8" "$tcg_root/thermal/thermal_zone9" \
+  "$tcg_root/thermal/cooling_device0" \
+  "$tcg_root/psy/max77779-battery" "$tcg_root/psy/max77779-charger" \
+  "$tcg_root/cpufreq/policy0" "$tcg_root/cpufreq/policy2" "$tcg_root/cpufreq/policy7" \
+  "$tcg_root/devfreq/34f00000.gpu" "$tcg_root/backlight/panel0" \
+  "$tcg_root/proc/4001" "$tcg_root/proc/4002" "$tcg_root/proc/4003" \
+  "$tcg_root/run" "$tcg_root/var"
+
+printf 'battery-thermal\n' > "$tcg_root/thermal/thermal_zone0/type"
+printf 'big-thermal\n' > "$tcg_root/thermal/thermal_zone1/type"
+printf 'rfpa-thermal\n' > "$tcg_root/thermal/thermal_zone2/type"
+printf 'quiet-thermal\n' > "$tcg_root/thermal/thermal_zone3/type"
+printf 'chg-thermal\n' > "$tcg_root/thermal/thermal_zone4/type"
+printf 'usb-pwr-thermal\n' > "$tcg_root/thermal/thermal_zone5/type"
+printf 'flash-thermal\n' > "$tcg_root/thermal/thermal_zone6/type"
+printf 'disp0-thermal\n' > "$tcg_root/thermal/thermal_zone7/type"
+printf 'north-thermal\n' > "$tcg_root/thermal/thermal_zone8/type"
+printf 'soc-thermal\n' > "$tcg_root/thermal/thermal_zone9/type"
+printf '7\n' > "$tcg_root/thermal/cooling_device0/cur_state"
+
+for p in policy0 policy2 policy7; do
+  printf '300000 900000 1200000 1600000 1800000 2000000 2100000 2400000 3200000\n' > "$tcg_root/cpufreq/$p/scaling_available_frequencies"
+  printf '300000\n' > "$tcg_root/cpufreq/$p/cpuinfo_min_freq"
+  printf '3200000\n' > "$tcg_root/cpufreq/$p/cpuinfo_max_freq"
+  printf '300000\n' > "$tcg_root/cpufreq/$p/scaling_min_freq"
+  printf '3200000\n' > "$tcg_root/cpufreq/$p/scaling_max_freq"
+done
+printf '198000000 435000000 750000000 1094000000\n' > "$tcg_root/devfreq/34f00000.gpu/available_frequencies"
+printf '1094000000\n' > "$tcg_root/devfreq/34f00000.gpu/max_freq"
+printf '1000\n' > "$tcg_root/backlight/panel0/max_brightness"
+printf '900\n' > "$tcg_root/backlight/panel0/brightness"
+printf 'llama-server\n' > "$tcg_root/proc/4001/comm"
+printf 'llama-server\0--model\0test\0' > "$tcg_root/proc/4001/cmdline"
+printf 'pi\n' > "$tcg_root/proc/4002/comm"
+printf '/usr/bin/pi\0' > "$tcg_root/proc/4002/cmdline"
+printf 'sshd\n' > "$tcg_root/proc/4003/comm"
+printf '/usr/bin/sshd\0' > "$tcg_root/proc/4003/cmdline"
+
+set_tcg_temps() {
+  local bat=$1 die=$2 ntc=${3:-28000} usbpwr=${4:-28000} chg=${5:-28000}
+  printf '%s\n' "$bat" > "$tcg_root/thermal/thermal_zone0/temp"
+  printf '%s\n' "$die" > "$tcg_root/thermal/thermal_zone1/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone2/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone3/temp"
+  printf '%s\n' "$chg" > "$tcg_root/thermal/thermal_zone4/temp"
+  printf '%s\n' "$usbpwr" > "$tcg_root/thermal/thermal_zone5/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone6/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone7/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone8/temp"
+  printf '%s\n' "$ntc" > "$tcg_root/thermal/thermal_zone9/temp"
+}
+
+run_tcg() {
+  local now_s=$1
+  SYS_THERMAL_DIR="$tcg_root/thermal" \
+  SYS_POWER_SUPPLY_DIR="$tcg_root/psy" \
+  SYS_CPUFREQ_DIR="$tcg_root/cpufreq" \
+  SYS_DEVFREQ_DIR="$tcg_root/devfreq" \
+  SYS_BACKLIGHT_DIR="$tcg_root/backlight" \
+  PROC_DIR="$tcg_root/proc" \
+  STATE_FILE="$tcg_root/run/state" \
+  PERSIST_FILE="$tcg_root/run/persist" \
+  LOG_FILE="$tcg_root/run/log" \
+  SHUTDOWN_RECORD_FILE="$tcg_root/var/last-thermal-shutdown.json" \
+  NOW_EPOCH_OVERRIDE="$now_s" \
+  KILL_CMD="echo \"\$1:\$2\" >> '$tcg_root/run/killed'" \
+  DPMS_CMD="echo dpms_off >> '$tcg_root/run/dpms'" \
+  SYNC_CMD="echo synced >> '$tcg_root/run/sync'" \
+  POWEROFF_CMD="echo poweroff >> '$tcg_root/run/poweroff'" \
+  sh "$tcg" --once
+}
+
+# 1. 80% / 75% continuous-USB bypass hysteresis + 8-NTC virtual skin
+printf '1\n' > "$tcg_root/psy/max77779-charger/online"
+printf 'auto\n' > "$tcg_root/psy/max77779-charger/charge_behaviour"
+printf '1500000\n' > "$tcg_root/psy/max77779-charger/input_current_limit"
+printf '79\n' > "$tcg_root/psy/max77779-battery/capacity"
+set_tcg_temps 28000 35000 28000 28000 28000
+run_tcg 1000
+grep -qx 'tier=STEADY' "$tcg_root/run/state"
+grep -qx 'skin_source=ntc8' "$tcg_root/run/state"
+grep -qx 'auto' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '2400000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
+
+printf '80\n' > "$tcg_root/psy/max77779-battery/capacity"
+run_tcg 1005
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx 'soc_bypass_latched=1' "$tcg_root/run/state"
+
+printf '78\n' > "$tcg_root/psy/max77779-battery/capacity"
+run_tcg 1010
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+
+printf '75\n' > "$tcg_root/psy/max77779-battery/capacity"
+run_tcg 1015
+grep -qx 'auto' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx 'soc_bypass_latched=0' "$tcg_root/run/state"
+
+# 2. Thermal charge inhibit >= 40 C battery & Battery Defender dwell release
+printf '60\n' > "$tcg_root/psy/max77779-battery/capacity"
+set_tcg_temps 40000 50000 35000 35000 35000
+run_tcg 2000
+grep -qx 'defender_active=1' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '2000000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
+
+set_tcg_temps 32000 40000 30000 30000 30000
+run_tcg 2100
+grep -qx 'defender_active=1' "$tcg_root/run/state"
+run_tcg 2700
+grep -qx 'defender_active=1' "$tcg_root/run/state"
+run_tcg 3000
+grep -qx 'defender_active=0' "$tcg_root/run/state"
+grep -qx 'auto' "$tcg_root/psy/max77779-charger/charge_behaviour"
+
+# 3. Battery Defender 2h dwell at 38.5 C
+set_tcg_temps 38500 45000 34000 34000 34000
+run_tcg 10000
+grep -qx 'defender_active=0' "$tcg_root/run/state"
+run_tcg 17200
+grep -qx 'defender_active=1' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+rm -f "$tcg_root/run/persist"
+
+# 4. HOT (>= 42 C bat or >= 82 C die) clamps CPU <= 1.2 GHz, GPU <= 435 MHz, backlight <= 40%
+printf '900\n' > "$tcg_root/backlight/panel0/brightness"
+printf '1094000000\n' > "$tcg_root/devfreq/34f00000.gpu/max_freq"
+set_tcg_temps 42000 60000 35000 35000 35000
+run_tcg 20000
+grep -qx 'tier=HOT' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '1200000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
+grep -qx '435000000' "$tcg_root/devfreq/34f00000.gpu/max_freq"
+grep -qx '400' "$tcg_root/backlight/panel0/brightness"
+
+# 5. EMERGENCY (>= 46 C bat or >= 92 C die) kills heavy procs, clamps CPU/GPU, DPMS off
+: > "$tcg_root/run/killed"
+: > "$tcg_root/run/dpms"
+set_tcg_temps 35000 92000 35000 35000 35000
+run_tcg 20100
+grep -qx 'tier=EMERGENCY' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '900000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
+grep -qx '198000000' "$tcg_root/devfreq/34f00000.gpu/max_freq"
+grep -qx '4001:llama-server' "$tcg_root/run/killed"
+grep -qx '4002:pi' "$tcg_root/run/killed"
+assert_absent '4003:sshd' "$tcg_root/run/killed"
+grep -qx 'dpms_off' "$tcg_root/run/dpms"
+
+# 6. CRITICAL (>= 52 C bat or >= 102 C die) writes shutdown record and powers off
+: > "$tcg_root/run/poweroff"
+set_tcg_temps 52000 70000 35000 35000 35000
+run_tcg 20200
+grep -qx 'tier=CRITICAL' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+test -s "$tcg_root/var/last-thermal-shutdown.json"
+grep -q '"tier":"CRITICAL"' "$tcg_root/var/last-thermal-shutdown.json"
+grep -qx 'poweroff' "$tcg_root/run/poweroff"
+
+# 7. Independent USB-C overheat while bat/die cool + 60s hysteresis + zero cdev writes
+rm -f "$tcg_root/run/persist"
+printf '50\n' > "$tcg_root/psy/max77779-battery/capacity"
+set_tcg_temps 27000 33000 28000 53000 45000
+run_tcg 30000
+grep -qx 'usbc_alert=1' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '0' "$tcg_root/psy/max77779-charger/input_current_limit"
+grep -qx '7' "$tcg_root/thermal/cooling_device0/cur_state"
+
+set_tcg_temps 27000 33000 28000 48000 45000
+run_tcg 30010
+grep -qx 'usbc_alert=1' "$tcg_root/run/state"
+run_tcg 30040
+grep -qx 'usbc_alert=1' "$tcg_root/run/state"
+run_tcg 30070
+grep -qx 'usbc_alert=0' "$tcg_root/run/state"
+grep -qx 'tier=WARM' "$tcg_root/run/state"
+grep -qx 'auto' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '500000' "$tcg_root/psy/max77779-charger/input_current_limit"
+grep -qx '7' "$tcg_root/thermal/cooling_device0/cur_state"
+
+set_tcg_temps 27000 33000 28000 32000 32000
+run_tcg 30080
+run_tcg 30090
+grep -qx 'tier=STEADY' "$tcg_root/run/state"
+grep -qx 'auto' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '1500000' "$tcg_root/psy/max77779-charger/input_current_limit"
+grep -qx '7' "$tcg_root/thermal/cooling_device0/cur_state"
+
+# 8. Fail-closed on missing/invalid sensors + proxy fallback
+rm -f "$tcg_root/run/persist"
+printf '%s\n' '-274000' > "$tcg_root/thermal/thermal_zone0/temp"
+printf '35000\n' > "$tcg_root/thermal/thermal_zone1/temp"
+rm -f "$tcg_root/thermal/thermal_zone9/temp"
+run_tcg 40000
+grep -qx 'tier=WARM' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '500000' "$tcg_root/psy/max77779-charger/input_current_limit"
+
+printf '%s\n' '-274000' > "$tcg_root/thermal/thermal_zone1/temp"
+run_tcg 40010
+grep -qx 'tier=HOT' "$tcg_root/run/state"
+grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
+grep -qx '1200000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
+
+printf '30000\n' > "$tcg_root/thermal/thermal_zone0/temp"
+printf '40000\n' > "$tcg_root/thermal/thermal_zone1/temp"
+run_tcg 40020
+grep -qx 'skin_source=proxy' "$tcg_root/run/state"
+grep -qx '7' "$tcg_root/thermal/cooling_device0/cur_state"
+
+echo "ok - omamobile-device-mustang laguna-hyprland-session, chromium wrapper, bluetooth coex/addr, and thermal-charger-guard"
