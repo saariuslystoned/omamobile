@@ -66,7 +66,7 @@ case ${1:-} in
     [[ -f $dir/SHA256SUMS && -f $dir/device.conf ]] || die "no boot files in $dir (DEVICE=<codename> KERNEL_OUT=<build> tools/stage-boot-files)"
     (cd "$dir" && sha256sum --quiet --strict -c SHA256SUMS) || die "$dir fails its checksums: stage it again"
     grep -cE '  SOURCES$' "$dir/SHA256SUMS" >/dev/null || die "$dir has no SOURCES (staged by an older tools/stage-boot-files): stage it again"
-    code=$(sed -n 's/^CODENAME=\([a-z0-9]*\)$/\1/p' "$dir/device.conf")
+    code=$(sed -n 's/^CODENAME="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$dir/device.conf" | tail -1)
     [[ -n $code && -f $ROOT/device/$code/device.conf ]] || die "$dir/device.conf names no known device"
     bu_load_descriptor "$ROOT/device/$code/device.conf"
     if ! diff -u "$dir/SOURCES" <(boot_sources) > /dev/null; then

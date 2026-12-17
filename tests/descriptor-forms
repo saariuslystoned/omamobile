@@ -1,0 +1,174 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# A descriptor key reaches the tools that read one key at a time in both of
+# the forms the format allows (KEY=value and KEY="value", docs/RELEASES.md
+# §3): tools/build-rootfs (PACKAGE, ROOTFS_PACKAGES, INSTALL_LINK),
+# tools/make-bundle (BOOT_IMAGES, NAME, INSTALL_SLOT) and
+# tools/stage-boot-files --check (CODENAME). Each read one form only, so a
+# valid descriptor written in the other was read as empty: tools/make-bundle
+# could not read the BOOT_IMAGES=boot that device/dodge and
+# device/enchilada write, and said the descriptor had none.
+#
+# The readers are checked against bin/omamobile's load_device on every
+# descriptor in device/, key by key, and a key set twice must read as the
+# last line sets it, as load_device takes it. No phone, no container,
+# nothing built: the tools are run in stand-in trees and stop at the first
+# thing a bare tree lacks.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+t=$(mktemp -d); trap '[[ -n ${KEEP:-} ]] || rm -rf "$t"' EXIT
+
+# The tools' own reader, taken from the tool, so this suite can't drift from
+# it. It reads $conf, as it does in the tools.
+reader=$(grep -m1 '^desc() {' tools/make-bundle) || fail "tools/make-bundle has no desc() reader"
+for f in tools/build-rootfs tools/release; do
+  [[ $(grep -m1 '^desc() {' "$f") == "$reader" ]] || fail "$f reads a descriptor key differently from tools/make-bundle"
+done
+eval "$reader"
+
+# load_device's own two line forms (bin/omamobile, and
+# packages/omamobile-boot-update/lib/descriptor.sh): the last line that sets
+# the key wins, a line in neither form is a refusal there and is skipped here.
+canonical() {  # FILE KEY
+  local line value="" \
+    quoted='^([A-Z][A-Z0-9_]*)="([^"$`\\]*)"$' \
+    bare='^([A-Z][A-Z0-9_]*)=([^"$`\\'"'"'[:space:]]*)$'
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ $quoted || $line =~ $bare ]] || continue
+    [[ ${BASH_REMATCH[1]} == "$2" ]] && value=${BASH_REMATCH[2]}
+  done < "$1"
+  printf '%s' "$value"
+}
+
+# Every descriptor in the tree, for every key a tool reads one at a time
+n=0
+for conf in device/*/device.conf; do
+  for key in CODENAME NAME PACKAGE ROOTFS_PACKAGES BOOT_IMAGES INSTALL_SLOT INSTALL_LINK; do
+    got=$(desc "$key") want=$(canonical "$conf" "$key")
+    [[ $got == "$want" ]] || fail "$conf: $key reads '$got', load_device reads '$want'"
+  done
+  n=$((n + 1))
+done
+pass "the tools' reader agrees with bin/omamobile's load_device on $n descriptors in device/"
+
+# The descriptors that write the bare form today (the regression)
+for d in dodge enchilada; do
+  conf=device/$d/device.conf
+  [[ $(desc BOOT_IMAGES) == boot ]] || fail "$conf: BOOT_IMAGES=boot reads '$(desc BOOT_IMAGES)'"
+done
+pass "device/dodge and device/enchilada's bare BOOT_IMAGES=boot is read"
+
+# A key set twice, in either form, reads as the last line sets it
+conf=$t/twice
+printf 'PACKAGE=omamobile-device-first\nPACKAGE="omamobile-device-last"\n' > "$conf"
+[[ $(desc PACKAGE) == omamobile-device-last ]] || fail "a key set twice reads '$(desc PACKAGE)', not the last line's value"
+# And a longer key that starts with the same letters is a different key
+printf 'BOOT_IMAGES=boot\nBOOT_IMAGES_EXTRA=dtbo\n' > "$conf"
+[[ $(desc BOOT_IMAGES) == boot && $(desc BOOT_IMAGES_EXTRA) == dtbo ]] || fail "a key is matched whole"
+pass "a key set twice reads as the last line sets it, and a longer key is a different key"
+
+# ---------------------------------------------------------- build-rootfs
+# A tree with the builder and a stand-in for its alarm library: it reads
+# PACKAGE, ROOTFS_PACKAGES and INSTALL_LINK and then stops at the
+# [omamobile] repository this tree has no sign of.
+R=$t/rootfs-repo
+mkdir -p "$R/tools/lib" "$R/device/zz"
+cp tools/build-rootfs "$R/tools/"
+cat > "$R/tools/lib/alarm.sh" <<'EOF'
+alarm_die() { echo "$*" >&2; exit 1; }
+alarm_say() { echo "$*"; }
+EOF
+# QUOTED-LINES and BARE-LINES, one descriptor each: a bare value holds no
+# space, so its lists have one entry
+rootfs_conf() {  # FORM [EXTRA-LINES...]
+  { if [[ $1 == quoted ]]; then
+      printf 'CODENAME="zz"\nNAME="Test Phone"\nUFS_RW="boot_b dtbo_b userdata"\nBOOT_IMAGES="boot dtbo"\n'
+    else
+      printf 'CODENAME=zz\nNAME=Test\nUFS_RW=userdata\nBOOT_IMAGES=boot\n'
+    fi
+    printf '%s\n' "${@:2}"; } > "$R/device/zz/device.conf"
+}
+build_rootfs() {  # ARGS...
+  DEVICE=zz KERNEL_OUT=$t/kernel "$R/tools/build-rootfs" --version fixture "$@" > "$t/out" 2>&1 || return 0
+  fail "tools/build-rootfs got further than this tree goes"
+}
+says() { grep -cF -- "$1" "$t/out" >/dev/null; }
+past_the_descriptor() { says "no [omamobile] repository"; }
+
+for form in quoted bare; do
+  if [[ $form == quoted ]]; then pkg='PACKAGE="omamobile-device-zz"' rootfs_pkgs='ROOTFS_PACKAGES="omamobile-audio"' bad='ROOTFS_PACKAGES="bad_name"' link='INSTALL_LINK="yes"'
+  else pkg=PACKAGE=omamobile-device-zz rootfs_pkgs=ROOTFS_PACKAGES=omamobile-audio bad=ROOTFS_PACKAGES=bad_name link=INSTALL_LINK=yes; fi
+
+  rootfs_conf "$form" "$pkg" "$rootfs_pkgs"
+  build_rootfs
+  past_the_descriptor || { cat "$t/out" >&2; fail "build-rootfs, $form PACKAGE and ROOTFS_PACKAGES: reads them"; }
+
+  # ROOTFS_PACKAGES is read, not silently dropped: a name it refuses stops the build
+  rootfs_conf "$form" "$pkg" "$bad"
+  build_rootfs
+  says "ROOTFS_PACKAGES may hold only package names" || { cat "$t/out" >&2; fail "build-rootfs, $form ROOTFS_PACKAGES: a bad package name stops it"; }
+
+  rootfs_conf "$form" "$pkg" "$rootfs_pkgs" "$link"
+  build_rootfs --install-link
+  past_the_descriptor || { cat "$t/out" >&2; fail "build-rootfs, $form INSTALL_LINK=yes: allows an image for the install link"; }
+done
+
+# The same checks the other way round: without the key, each refusal is said
+rootfs_conf quoted 'ROOTFS_PACKAGES="omamobile-audio"'
+build_rootfs
+says "has no PACKAGE" || { cat "$t/out" >&2; fail "build-rootfs refuses a descriptor with no PACKAGE"; }
+rootfs_conf quoted 'PACKAGE="omamobile device zz"'
+build_rootfs
+says "PACKAGE must be a package name" || { cat "$t/out" >&2; fail "build-rootfs refuses a PACKAGE that is no package name"; }
+rootfs_conf quoted 'PACKAGE="omamobile-device-zz"'
+build_rootfs --install-link
+says "INSTALL_LINK=yes (or test)" || { cat "$t/out" >&2; fail "build-rootfs refuses --install-link with no INSTALL_LINK"; }
+pass "tools/build-rootfs reads PACKAGE, ROOTFS_PACKAGES and INSTALL_LINK in both forms, and still refuses a missing or malformed one"
+
+# ------------------------------------------------------------ make-bundle
+# A tree with the bundler and the files it looks for before the descriptor's
+# BOOT_IMAGES; it stops at the root image this tree has no sign of.
+if command -v flock >/dev/null; then
+  M=$t/bundle-repo
+  mkdir -p "$M/tools/lib" "$M/device/zz" "$M/docs"
+  cp tools/make-bundle "$M/tools/"
+  : > "$M/tools/lib/bundle-tar.sh"
+  echo guide > "$M/docs/INSTALL.md"
+  for f in $(sed -n 's/^provision_tools="\(.*\)"$/\1/p' tools/make-bundle); do install -Dm755 /dev/null "$M/tools/$f"; done
+  make_bundle() {
+    DEVICE=zz "$M/tools/make-bundle" --unsigned --version fixture > "$t/out" 2>&1 || return 0
+    fail "tools/make-bundle got further than this tree goes"
+  }
+  for lines in 'BOOT_IMAGES="boot dtbo"' 'BOOT_IMAGES=boot'; do
+    printf 'CODENAME=zz\nNAME="Test Phone"\n%s\n' "$lines" > "$M/device/zz/device.conf"
+    make_bundle
+    says "no root image with a .sha256" || { cat "$t/out" >&2; fail "make-bundle, $lines: reads it"; }
+  done
+  printf 'CODENAME=zz\nNAME="Test Phone"\nBOOT_IMAGES=""\n' > "$M/device/zz/device.conf"
+  make_bundle
+  says "has no BOOT_IMAGES" || { cat "$t/out" >&2; fail "make-bundle refuses a descriptor with no BOOT_IMAGES"; }
+  pass "tools/make-bundle reads BOOT_IMAGES in both forms, and still refuses an empty one"
+else
+  pass "tools/make-bundle's BOOT_IMAGES # SKIP no flock"
+fi
+
+# ------------------------------------------------------- stage-boot-files
+# --check reads the staged descriptor's CODENAME to find the device in this
+# tree. The staged copy is the device's own descriptor, so a quoted CODENAME
+# must name the device as a bare one does.
+if command -v git >/dev/null && git rev-parse --git-dir >/dev/null 2>&1; then
+  bf=$t/boot-files && mkdir -p "$bf"
+  echo dtbo > "$bf/dtbo.img"; echo initramfs > "$bf/initramfs.cpio.lz4"
+  tools/stage-boot-files --sources cheetah > "$bf/SOURCES"
+  for form in 'CODENAME=cheetah' 'CODENAME="cheetah"'; do
+    sed "s/^CODENAME=cheetah\$/$form/" device/cheetah/device.conf > "$bf/device.conf"
+    (cd "$bf" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+    tools/stage-boot-files --check "$bf" > "$t/out" 2>&1 || { cat "$t/out" >&2; fail "stage-boot-files --check, $form: names the device"; }
+  done
+  pass "tools/stage-boot-files --check reads the staged CODENAME in both forms"
+else
+  pass "tools/stage-boot-files --check # SKIP not a git checkout"
+fi

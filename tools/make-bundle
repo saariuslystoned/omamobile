@@ -134,11 +134,16 @@ provision_tools="phone-provision nv-backup phone-ssh phone-ssh-proxy extract-ven
 for f in $provision_tools; do [[ -f tools/$f ]] || die "no tools/$f"; done
 [[ -f docs/INSTALL.md ]] || die "no docs/INSTALL.md"
 [[ -f tools/lib/bundle-tar.sh ]] || die "no tools/lib/bundle-tar.sh"
-boot_images=$(sed -n 's/^BOOT_IMAGES="\(.*\)"$/\1/p' "$conf")
+# A descriptor key in either of its two line forms (KEY=value and
+# KEY="value", RELEASES §3) and, as bin/omamobile's load_device does, from
+# the last line that sets it. tools/release reads a key the same way.
+desc() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$conf" | tail -1; }
+boot_images=$(desc BOOT_IMAGES)
 [[ -n $boot_images ]] || die "$conf has no BOOT_IMAGES"
+device_name=$(desc NAME)
 # Where the release installs (tools/bundle-manifest checks the value): slot
 # B, or the slot the phone runs from (docs/ACTIVE-SLOT-PLAN.md §1)
-install_slot=$(sed -nE 's/^INSTALL_SLOT="?([^"]*)"?$/\1/p' "$conf" | tail -1)
+install_slot=$(desc INSTALL_SLOT)
 install_slot=${install_slot:-b}
 if [[ -z $rootfs ]]; then
   shopt -s nullglob
@@ -233,7 +238,7 @@ for f in "$rootfs" "$rootfs.sha256" "${rootfs%.img.zst}.MANIFEST"; do
 done
 kernel_commit=$(git -C "${KERNEL_DIR:-$KERNEL_BASE/wt-int}" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 {
-  echo "# Omamobile $version ($label) for $(sed -n 's/^NAME="\(.*\)"$/\1/p' "$conf") ($DEVICE)"
+  echo "# Omamobile $version ($label) for $device_name ($DEVICE)"
   echo "version: $version"
   echo "label: $label"
   echo "device: $DEVICE"
@@ -274,7 +279,7 @@ the bootloader, radio, persist, efs, modem, devinfo or vbmeta."
 was erased). Or flash Google's factory image for $DEVICE."
 fi
 cat > "$dir/README.txt" <<EOF
-Omamobile $version for the $(sed -n 's/^NAME="\(.*\)"$/\1/p' "$conf") ($DEVICE)
+Omamobile $version for the $device_name ($DEVICE)
 $(printf '%s' "$label" | tr '[:lower:]' '[:upper:]')
 
 This is a $label: it installs and runs, but some hardware is still being
