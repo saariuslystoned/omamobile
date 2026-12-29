@@ -780,6 +780,98 @@ run_tcg() {
   sh "$tcg" --once
 }
 
+# Give each regression its own mock tree, including run/{persist,state,log}.
+# run_tcg invokes the guard under sh with all system paths redirected.
+new_tcg_case() {
+  tcg_root="$tmp/tcg-$1"
+  bat="$tcg_root/psy/max77779-battery"
+  chg="$tcg_root/psy/max77779-charger"
+  icl="$chg/input_current_limit"
+  beh="$chg/charge_behaviour"
+  state="$tcg_root/run/state"
+  mkdir -p "$bat" "$chg" "$tcg_root/run" "$tcg_root/thermal/thermal_zone0" "$tcg_root/thermal/thermal_zone1"
+  printf 'battery-thermal\n' > "$tcg_root/thermal/thermal_zone0/type"
+  printf 'big-thermal\n' > "$tcg_root/thermal/thermal_zone1/type"
+  printf '35000\n' > "$tcg_root/thermal/thermal_zone1/temp"
+  printf '50\n' > "$bat/capacity"
+}
+
+# A: WARM -> HOT must not restore nominal current.
+(
+  new_tcg_case A
+  printf '1500000\n' > "$icl"
+  printf '[auto] inhibit-charge\n' > "$beh"
+  printf '39000\n' > "$tcg_root/thermal/thermal_zone0/temp"
+  run_tcg 1000
+  grep -qx 'tier=WARM' "$state"
+  grep -qx 'want_icl_ua=500000' "$state"
+  grep -qx '500000' "$icl"
+  printf '43000\n' > "$tcg_root/thermal/thermal_zone0/temp"
+  run_tcg 1005
+  grep -qx 'tier=HOT' "$state"
+  grep -qx 'want_icl_ua=500000' "$state"
+  grep -qx 'want_behaviour=inhibit-charge' "$state"
+  grep -qx '500000' "$icl"
+  grep -qx 'inhibit-charge' "$beh"
+)
+
+# B: even at STEADY, missing or unreadable ICL must keep charging inhibited.
+(
+  new_tcg_case B
+  printf '30000\n' > "$tcg_root/thermal/thermal_zone0/temp"
+  printf 'auto [inhibit-charge]\n' > "$beh"
+  run_tcg 1000
+  grep -qx 'tier=STEADY' "$state"
+  grep -qx 'want_behaviour=auto' "$state"
+  grep -q 'holding inhibit-charge' "$tcg_root/run/log"
+  grep -Fqx 'auto [inhibit-charge]' "$beh"
+  test ! -e "$icl"
+  # A writable but empty node is not a known reduction, even as root.
+  : > "$icl"
+  printf '[auto] inhibit-charge\n' > "$beh"
+  run_tcg 1005
+  test ! -s "$icl"
+  grep -qx 'inhibit-charge' "$beh"
+  # A successful write without inhibition readback cannot permit a raise.
+  rm "$beh"
+  ln -s /dev/null "$beh"
+  printf '500000\n' > "$icl"
+  run_tcg 1010
+  grep -qx '500000' "$icl"
+)
+
+# C: decimal fallback readings, including an oversized thermal-zone value.
+(
+  new_tcg_case C
+  printf '999999999999999999999999\n' > "$tcg_root/thermal/thermal_zone0/temp"
+  printf '08\n' > "$bat/temp"
+  printf '009\n' > "$bat/capacity"
+  run_tcg 0009 2> "$tcg_root/run/errors"
+  test ! -s "$tcg_root/run/errors"
+  grep -qx 'bat_mc=800' "$state"
+  grep -qx 'soc_pct=9' "$state"
+)
+
+# D: call the loader alone so no fresh skin estimate can mask bad state.
+(
+  new_tcg_case D
+  awk '/^(norm_int|load_persist)\(\) \{/ {copy=1} copy; /^}/ {copy=0}' "$tcg" > "$tcg_root/loader.sh"
+  PERSIST_FILE="$tcg_root/run/persist" sh -eu -s -- "$tcg_root/loader.sh" <<'SH'
+. "$1"
+printf 'ema_skin_mc=-0009\nema_skin_valid=1\ndefender_active=2\nusbc_cool_since=999999999999999999999\n' > "$PERSIST_FILE"
+DEFENDER_ACTIVE=0
+USBC_COOL_SINCE=0
+load_persist
+test "$DEFENDER_ACTIVE:$USBC_COOL_SINCE" = '0:0'
+test "$EMA_SKIN_VALID:$EMA_SKIN_MC" = '1:-9'
+for entry in 'ema_skin_mc=200000' 'ema_skin_mc=-200000' 'ema_skin_mc=bad' ''; do
+  printf 'ema_skin_valid=1\n%s\n' "$entry" > "$PERSIST_FILE"
+  load_persist
+  test "$EMA_SKIN_VALID:$EMA_SKIN_MC" = '0:0'
+done
+SH
+)
+
 # 1. 80% / 75% continuous-USB bypass hysteresis + 8-NTC virtual skin
 printf '1\n' > "$tcg_root/psy/max77779-charger/online"
 printf 'auto\n' > "$tcg_root/psy/max77779-charger/charge_behaviour"
@@ -849,6 +941,7 @@ grep -qx '400' "$tcg_root/backlight/panel0/brightness"
 set_tcg_temps 35000 92000 35000 35000 35000
 run_tcg 20100
 grep -qx 'tier=EMERGENCY' "$tcg_root/run/state"
+grep -qx 'want_icl_ua=500000' "$tcg_root/run/state"
 grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
 grep -qx '900000' "$tcg_root/cpufreq/policy7/scaling_max_freq"
 grep -qx '198000000' "$tcg_root/devfreq/34f00000.gpu/max_freq"
@@ -862,6 +955,7 @@ grep -qx 'dpms_off' "$tcg_root/run/dpms"
 set_tcg_temps 52000 70000 35000 35000 35000
 run_tcg 20200
 grep -qx 'tier=CRITICAL' "$tcg_root/run/state"
+grep -qx 'want_icl_ua=500000' "$tcg_root/run/state"
 grep -qx 'inhibit-charge' "$tcg_root/psy/max77779-charger/charge_behaviour"
 test -s "$tcg_root/var/last-thermal-shutdown.json"
 grep -q '"tier":"CRITICAL"' "$tcg_root/var/last-thermal-shutdown.json"

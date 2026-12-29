@@ -158,43 +158,74 @@ fmt_mc() {
   printf '%s%d.%dC' "$_fm_sign" "$(( _fm_val / 1000 ))" "$(( (_fm_val % 1000) / 100 ))"
 }
 
-is_signed_int() {
-  case "$1" in
-    ""|-) return 1 ;;
-  esac
-  case "${1#-}" in
+# Return decimal digits in NORM_INT. Shell arithmetic treats 08/09 as bad
+# octal. Ten digits cover epoch seconds and Hz, with room for 64-bit math.
+norm_int() {
+  NORM_INT=""
+  _ni_digits="$1"
+  if [ "${2:-}" = signed ]; then _ni_digits="${1#-}"; fi
+  case "$_ni_digits" in
     ""|*[!0-9]*) return 1 ;;
   esac
-  return 0
+  # Remove the whole leading run of zeros before checking the length.
+  _ni_zeros="${_ni_digits%%[!0]*}"
+  _ni_digits="${_ni_digits#"$_ni_zeros"}"
+  [ "${#_ni_digits}" -le 10 ] || return 1
+  case "$1" in
+    -*) NORM_INT="${_ni_digits:+-}${_ni_digits:-0}" ;;
+    *) NORM_INT="${_ni_digits:-0}" ;;
+  esac
 }
 
-is_uint() {
-  case "$1" in
-    ""|*[!0-9]*) return 1 ;;
-  esac
-  return 0
-}
+if norm_int "$CHARGE_STOP_SOC" && [ "$NORM_INT" -le 100 ]; then
+  CHARGE_STOP_SOC="$NORM_INT"
+else
+  CHARGE_STOP_SOC=80
+fi
+if norm_int "$CHARGE_START_SOC" && [ "$NORM_INT" -le 100 ]; then
+  CHARGE_START_SOC="$NORM_INT"
+else
+  CHARGE_START_SOC=75
+fi
 
 read_line_trimmed() {
-  if [ -r "$1" ]; then
-    tr -d '\r\n' < "$1" 2>/dev/null || true
+  # Discard partial output on I/O failure; never join separate readings.
+  if [ -r "$1" ] && _rlt_line="$(tr -d '\r' 2>/dev/null < "$1")"; then
+    printf '%s' "$_rlt_line"
   fi
+}
+
+read_int() {
+  norm_int "$(read_line_trimmed "$1")" "${2:-}"
 }
 
 load_persist() {
   [ -r "$PERSIST_FILE" ] || return 0
+  _lp_valid=0
+  _lp_mc=""
   while IFS='=' read -r _lp_k _lp_v; do
-    case "$_lp_k" in
-      soc_bypass_latched) is_uint "$_lp_v" && SOC_BYPASS_LATCHED="$_lp_v" ;;
-      defender_active) is_uint "$_lp_v" && DEFENDER_ACTIVE="$_lp_v" ;;
-      defender_warm_since) is_uint "$_lp_v" && DEFENDER_WARM_SINCE="$_lp_v" ;;
-      defender_cool_since) is_uint "$_lp_v" && DEFENDER_COOL_SINCE="$_lp_v" ;;
-      usbc_alert_active) is_uint "$_lp_v" && USBC_ALERT_ACTIVE="$_lp_v" ;;
-      usbc_cool_since) is_uint "$_lp_v" && USBC_COOL_SINCE="$_lp_v" ;;
-      ema_skin_valid) is_uint "$_lp_v" && EMA_SKIN_VALID="$_lp_v" ;;
-      ema_skin_mc) is_signed_int "$_lp_v" && EMA_SKIN_MC="$_lp_v" ;;
+    norm_int "$_lp_v" signed || continue
+    case "$_lp_k:$NORM_INT" in
+      soc_bypass_latched:[01]) SOC_BYPASS_LATCHED="$NORM_INT" ;;
+      defender_active:[01]) DEFENDER_ACTIVE="$NORM_INT" ;;
+      defender_warm_since:[0-9]*) DEFENDER_WARM_SINCE="$NORM_INT" ;;
+      defender_cool_since:[0-9]*) DEFENDER_COOL_SINCE="$NORM_INT" ;;
+      usbc_alert_active:[01]) USBC_ALERT_ACTIVE="$NORM_INT" ;;
+      usbc_cool_since:[0-9]*) USBC_COOL_SINCE="$NORM_INT" ;;
+      ema_skin_valid:[01]) _lp_valid="$NORM_INT" ;;
+      ema_skin_mc:*)
+        if [ "$NORM_INT" -gt -200000 ] && [ "$NORM_INT" -lt 200000 ]; then
+          _lp_mc="$NORM_INT"
+        fi
+        ;;
     esac
   done < "$PERSIST_FILE"
+  EMA_SKIN_VALID=0
+  EMA_SKIN_MC=0
+  if [ "$_lp_valid" = 1 ] && [ -n "$_lp_mc" ]; then
+    EMA_SKIN_VALID=1
+    EMA_SKIN_MC="$_lp_mc"
+  fi
 }
 
 save_persist() {
@@ -237,8 +268,8 @@ read_sensors() {
   for _rs_tz in "$SYS_THERMAL_DIR"/thermal_zone*; do
     [ -d "$_rs_tz" ] || continue
     _rs_type="$(read_line_trimmed "$_rs_tz/type")"
-    _rs_temp="$(read_line_trimmed "$_rs_tz/temp")"
-    is_signed_int "$_rs_temp" || continue
+    read_int "$_rs_tz/temp" signed || continue
+    _rs_temp="$NORM_INT"
     # Skip THERMAL_TEMP_INVALID (-274000) and out-of-range bogus reads
     if [ "$_rs_temp" -le -200000 ] || [ "$_rs_temp" -ge 200000 ]; then
       continue
@@ -271,15 +302,13 @@ read_sensors() {
 
   _rs_bdir="$SYS_POWER_SUPPLY_DIR/$BATTERY_PSY_NAME"
   if [ -d "$_rs_bdir" ]; then
-    _rs_cap="$(read_line_trimmed "$_rs_bdir/capacity")"
-    if is_uint "$_rs_cap" && [ "$_rs_cap" -le 100 ]; then
-      SOC_PCT="$_rs_cap"
+    if read_int "$_rs_bdir/capacity" && [ "$NORM_INT" -le 100 ]; then
+      SOC_PCT="$NORM_INT"
       SOC_VALID=1
     fi
     if [ "$BAT_VALID" -eq 0 ]; then
-      _rs_bt="$(read_line_trimmed "$_rs_bdir/temp")"
-      if is_signed_int "$_rs_bt" && [ "$_rs_bt" -gt -2000 ] && [ "$_rs_bt" -lt 2000 ]; then
-        BAT_MC=$(( _rs_bt * 100 ))
+      if read_int "$_rs_bdir/temp" signed && [ "$NORM_INT" -gt -2000 ] && [ "$NORM_INT" -lt 2000 ]; then
+        BAT_MC=$(( NORM_INT * 100 ))
         BAT_VALID=1
       fi
     fi
@@ -287,8 +316,7 @@ read_sensors() {
 
   _rs_cdir="$SYS_POWER_SUPPLY_DIR/$CHARGER_PSY_NAME"
   if [ -d "$_rs_cdir" ]; then
-    _rs_on="$(read_line_trimmed "$_rs_cdir/online")"
-    if [ "$_rs_on" = "1" ]; then
+    if read_int "$_rs_cdir/online" && [ "$NORM_INT" = 1 ]; then
       CHARGER_ONLINE=1
     fi
   fi
@@ -516,7 +544,8 @@ evaluate_policy() {
        [ "$SOC_VALID" -eq 0 ]; then
       WANT_BEHAVIOUR="inhibit-charge"
     fi
-    if [ "$TIER" = "WARM" ] || [ "$BAT_VALID" -eq 0 ]; then
+    # Only STEADY may request nominal current, even with charging inhibited.
+    if [ "$TIER" != "STEADY" ] || [ "$BAT_VALID" -eq 0 ]; then
       WANT_ICL_UA="$ICL_WARM_UA"
     fi
     if [ "$SENSOR_FAILSAFE" -eq 1 ] && [ "$WANT_ICL_UA" -gt "$ICL_FAILSAFE_UA" ]; then
@@ -525,26 +554,49 @@ evaluate_policy() {
   fi
 }
 
+charge_behaviour_is() {
+  case "$(read_line_trimmed "$1")" in
+    *"[$2]"*|"$2") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+set_charge_behaviour() {
+  charge_behaviour_is "$1" "$2" && return 0
+  if [ -w "$1" ] && printf '%s\n' "$2" 2>/dev/null > "$1" && charge_behaviour_is "$1" "$2"; then
+    return 0
+  fi
+  log_msg "WARN cannot verify charge_behaviour=$2"
+  return 1
+}
+
 apply_charger_policy() {
   _acp_dir="$SYS_POWER_SUPPLY_DIR/$CHARGER_PSY_NAME"
   [ -d "$_acp_dir" ] || return 0
+  _acp_icl="$_acp_dir/input_current_limit"
+  _acp_beh="$_acp_dir/charge_behaviour"
+  read_int "$_acp_icl" || :
+  _acp_cur_icl="$NORM_INT"
 
-  # Never write cooling_device*/cur_state; use power_supply interface only.
-  if [ -w "$_acp_dir/input_current_limit" ]; then
-    _acp_cur_icl="$(read_line_trimmed "$_acp_dir/input_current_limit")"
-    if [ "$_acp_cur_icl" != "$WANT_ICL_UA" ]; then
-      printf '%s\n' "$WANT_ICL_UA" > "$_acp_dir/input_current_limit" 2>/dev/null || true
+  # Reduce first. Only zero is a safe write with unknown current. Never
+  # raise a known limit until the charger confirms inhibition.
+  if [ "$_acp_cur_icl" != "$WANT_ICL_UA" ] && [ -w "$_acp_icl" ] &&
+     { [ -n "$_acp_cur_icl" ] || [ "$WANT_ICL_UA" -eq 0 ]; }; then
+    if [ -n "$_acp_cur_icl" ] && [ "$_acp_cur_icl" -lt "$WANT_ICL_UA" ]; then
+      set_charge_behaviour "$_acp_beh" inhibit-charge || return 0
     fi
+    printf '%s\n' "$WANT_ICL_UA" 2>/dev/null > "$_acp_icl" ||
+      log_msg "WARN input_current_limit write failed want=$WANT_ICL_UA"
+    read_int "$_acp_icl" || :
+    _acp_cur_icl="$NORM_INT"
   fi
 
-  if [ -w "$_acp_dir/charge_behaviour" ]; then
-    _acp_cur_beh="$(read_line_trimmed "$_acp_dir/charge_behaviour")"
-    case "$_acp_cur_beh" in
-      *"[$WANT_BEHAVIOUR]"*|"$WANT_BEHAVIOUR") ;;
-      *)
-        printf '%s\n' "$WANT_BEHAVIOUR" > "$_acp_dir/charge_behaviour" 2>/dev/null || true
-        ;;
-    esac
+  # Do not release inhibition on a failed or missing readback.
+  if [ -z "$_acp_cur_icl" ] || [ "$_acp_cur_icl" -gt "$WANT_ICL_UA" ]; then
+    log_msg "WARN holding inhibit-charge: input_current_limit unverified or above $WANT_ICL_UA"
+    set_charge_behaviour "$_acp_beh" inhibit-charge || :
+  else
+    set_charge_behaviour "$_acp_beh" "$WANT_BEHAVIOUR" || :
   fi
 }
 
@@ -561,10 +613,10 @@ policy_role() {
 resolve_cap_khz() {
   _rc_dir="$1"
   _rc_target="$2"
-  _rc_cmin="$(read_line_trimmed "$_rc_dir/cpuinfo_min_freq")"
-  _rc_cmax="$(read_line_trimmed "$_rc_dir/cpuinfo_max_freq")"
-  is_uint "$_rc_cmin" || _rc_cmin=0
-  is_uint "$_rc_cmax" || _rc_cmax=99999999
+  read_int "$_rc_dir/cpuinfo_min_freq" || :
+  _rc_cmin="${NORM_INT:-0}"
+  read_int "$_rc_dir/cpuinfo_max_freq" || :
+  _rc_cmax="${NORM_INT:-99999999}"
 
   if [ -r "$_rc_dir/scaling_available_frequencies" ]; then
     _rc_avail="$(tr '\r\n' '  ' < "$_rc_dir/scaling_available_frequencies" 2>/dev/null || true)"
@@ -574,7 +626,8 @@ resolve_cap_khz() {
       _rc_best=""
       # shellcheck disable=SC2086
       for _rc_f in $_rc_avail; do
-        is_uint "$_rc_f" || continue
+        norm_int "$_rc_f" || continue
+        _rc_f="$NORM_INT"
         if [ -z "$_rc_low" ] || [ "$_rc_f" -lt "$_rc_low" ]; then _rc_low="$_rc_f"; fi
         if [ -z "$_rc_high" ] || [ "$_rc_f" -gt "$_rc_high" ]; then _rc_high="$_rc_f"; fi
         if [ "$_rc_target" -gt 0 ] && [ "$_rc_f" -le "$_rc_target" ]; then
@@ -618,10 +671,9 @@ apply_cpu_caps() {
       *) _acc_target="$TARGET_LIT" ;;
     esac
     _acc_res="$(resolve_cap_khz "$_acc_dir" "$_acc_target")"
-    is_uint "$_acc_res" || continue
+    norm_int "$_acc_res" || continue
 
-    _acc_min="$(read_line_trimmed "$_acc_dir/scaling_min_freq")"
-    if is_uint "$_acc_min" && [ "$_acc_min" -gt "$_acc_res" ] && [ -w "$_acc_dir/scaling_min_freq" ]; then
+    if read_int "$_acc_dir/scaling_min_freq" && [ "$NORM_INT" -gt "$_acc_res" ] && [ -w "$_acc_dir/scaling_min_freq" ]; then
       printf '%s\n' "$_acc_res" > "$_acc_dir/scaling_min_freq" 2>/dev/null || true
     fi
     _acc_max="$(read_line_trimmed "$_acc_dir/scaling_max_freq")"
@@ -657,7 +709,8 @@ apply_gpu_tpu_caps() {
     if [ -n "$_agc_avail" ]; then
       # shellcheck disable=SC2086
       for _agc_f in $_agc_avail; do
-        is_uint "$_agc_f" || continue
+        norm_int "$_agc_f" || continue
+        _agc_f="$NORM_INT"
         if [ -z "$_agc_low" ] || [ "$_agc_f" -lt "$_agc_low" ]; then _agc_low="$_agc_f"; fi
         if [ -z "$_agc_high" ] || [ "$_agc_f" -gt "$_agc_high" ]; then _agc_high="$_agc_f"; fi
         if [ "$GPU_TARGET_HZ" -gt 0 ] && [ "$_agc_f" -le "$GPU_TARGET_HZ" ]; then
@@ -676,7 +729,7 @@ apply_gpu_tpu_caps() {
       _agc_val="$GPU_TARGET_HZ"
     fi
 
-    if is_uint "$_agc_val" && [ "$_agc_val" -gt 0 ]; then
+    if [ "$_agc_val" -gt 0 ]; then
       printf '%s\n' "$_agc_val" > "$_agc_dir/max_freq" 2>/dev/null || true
       GPU_CAP_SUMMARY="${_agc_base}:${_agc_val}"
     fi
@@ -692,13 +745,9 @@ apply_display_cap() {
   for _adc_bl in "$SYS_BACKLIGHT_DIR"/*; do
     [ -d "$_adc_bl" ] || continue
     [ -w "$_adc_bl/brightness" ] || continue
-    _adc_max="$(read_line_trimmed "$_adc_bl/max_brightness")"
-    _adc_cur="$(read_line_trimmed "$_adc_bl/brightness")"
-    if ! is_uint "$_adc_max" || ! is_uint "$_adc_cur"; then
-      continue
-    fi
-    _adc_lim=$(( _adc_max * BACKLIGHT_CAP_PCT / 100 ))
-    if [ "$_adc_cur" -gt "$_adc_lim" ]; then
+    read_int "$_adc_bl/max_brightness" || continue
+    _adc_lim=$(( NORM_INT * BACKLIGHT_CAP_PCT / 100 ))
+    if read_int "$_adc_bl/brightness" && [ "$NORM_INT" -gt "$_adc_lim" ]; then
       printf '%s\n' "$_adc_lim" > "$_adc_bl/brightness" 2>/dev/null || true
     fi
   done
@@ -804,7 +853,8 @@ write_state() {
 }
 
 run_cycle() {
-  _rc_now="$(now_epoch)"
+  norm_int "$(now_epoch)" || :
+  _rc_now="${NORM_INT:-0}"
   load_persist
   read_sensors
   compute_virtual_skin
@@ -846,7 +896,7 @@ log_msg "START thermal-charger-guard charger=${CHARGER_PSY_NAME} battery=${BATTE
 while [ "$GUARD_STOP" -eq 0 ]; do
   _rc=0
   run_cycle || _rc=$?
-  if [ "$GUARD_ONCE" -eq 1 ] || [ "$_rc" -eq 2 ]; then
+  if [ "$GUARD_ONCE" = 1 ] || [ "$_rc" -eq 2 ]; then
     break
   fi
   _poll="$POLL_INTERVAL_IDLE"
